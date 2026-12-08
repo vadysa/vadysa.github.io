@@ -46,7 +46,6 @@
             background: #000;
         }
         #customControls {
-            display: none;
             width: 100%;
             margin-top: 12px;
             display: flex;
@@ -205,7 +204,7 @@
         <input type="file" id="videoFile" accept="video/*,.mkv">
         <div id="playerContainer">
             <video id="videoPlayer" style="display:block; width:100%; max-width:480px; background:#000;"></video>
-            <div id="customControls" style="display:none; width:100%; margin-top:12px; display: flex; flex-direction: row; align-items: center; gap: 8px; justify-content: center;">
+            <div id="customControls" style="width:100%; margin-top:12px; display: flex; flex-direction: row; align-items: center; gap: 8px; justify-content: center;">
                 <button id="playPauseBtn">▶️</button>
                 <span id="currentTime" style="min-width: 48px; text-align: right; font-variant-numeric: tabular-nums;">0:00</span>
                 <input type="range" id="progressBar" min="0" value="0" step="0.01" style="flex: 1 1 120px; min-width:80px; max-width:400px;">
@@ -246,6 +245,56 @@
         const fullscreenBtn = document.getElementById('fullscreenBtn');
         const playPauseBtn = document.getElementById('playPauseBtn');
 
+        // --- Workaround для залипшего iframe asbplayer v1.24.0 и его _playBlocker ---
+        let lastPlayAttemptTime = 0;
+        const originalPause = videoPlayer.pause.bind(videoPlayer);
+
+        function isAsbFrameStuckEmpty(frame) {
+            if (!frame) return false;
+            try {
+                const root = frame.contentDocument?.getElementById('root');
+                return !root || root.childElementCount === 0;
+            } catch {
+                return false;
+            }
+        }
+
+        function hideStuckAsbFrame() {
+            const frame = document.querySelector('iframe.asbplayer-ui-frame:not(.asbplayer-hide)');
+            if (isAsbFrameStuckEmpty(frame)) {
+                frame.classList.add('asbplayer-hide');
+            }
+        }
+
+        videoPlayer.pause = function() {
+            const frame = document.querySelector('iframe.asbplayer-ui-frame');
+            if (isAsbFrameStuckEmpty(frame) && Date.now() - lastPlayAttemptTime < 500) {
+                frame.classList.add('asbplayer-hide');
+                return;
+            }
+            return originalPause();
+        };
+
+        function safePlay() {
+            lastPlayAttemptTime = Date.now();
+            hideStuckAsbFrame();
+            const p = videoPlayer.play();
+            if (p && typeof p.catch === 'function') {
+                p.catch(() => {});
+            }
+        }
+
+        new MutationObserver(() => {
+            const frame = document.querySelector('iframe.asbplayer-ui-frame:not(.asbplayer-hide)');
+            if (!frame) return;
+            setTimeout(() => {
+                if (isAsbFrameStuckEmpty(frame)) {
+                    frame.classList.add('asbplayer-hide');
+                }
+            }, 800);
+        }).observe(document.body, { childList: true });
+        // ---------------------------------------------------------------------------
+
         function formatTime(sec) {
             if (isNaN(sec)) return '0:00';
             const m = Math.floor(sec / 60);
@@ -256,20 +305,13 @@
         fileInput.addEventListener('change', function(event) {
             const file = event.target.files[0];
             if (file) {
-                // Сохраняем названия в localStorage
                 const prevName = localStorage.getItem('currentVideoName');
                 if (prevName) {
                     localStorage.setItem('previousVideoName', prevName);
                 }
                 localStorage.setItem('currentVideoName', file.name);
-                // Обновляем отображение названий
                 updateVideoNames();
-                const url = URL.createObjectURL(file);
-                videoPlayer.src = url;
-                videoPlayer.load();
-                videoPlayer.play();
 
-                // Создаём "виртуальную папку" из одного файла
                 videoFiles = [{
                     name: file.name,
                     url: URL.createObjectURL(file),
@@ -279,16 +321,16 @@
                 currentIdx = 0;
                 playCurrentVideo();
                 renderVideoList();
-                saveToStorage(videoFiles, currentIdx);
+                saveToStorage(videoFiles, currentIdx, previousIdx);
             }
         });
+
         function updateVideoNames() {
             const cur = localStorage.getItem('currentVideoName') || '';
             const prev = localStorage.getItem('previousVideoName') || '';
             document.getElementById('currentVideoName').textContent = cur ? `Текущее видео: ${cur}` : '';
             document.getElementById('previousVideoName').textContent = prev ? `Прошлое видео: ${prev}` : '';
         }
-        // Показываем названия при загрузке страницы
         updateVideoNames();
 
         videoPlayer.addEventListener('play', () => {
@@ -354,9 +396,9 @@
         });
         playPauseBtn.addEventListener('click', () => {
             if (videoPlayer.paused) {
-                videoPlayer.play();
+                safePlay();
             } else {
-                videoPlayer.pause();
+                originalPause();
             }
         });
 
@@ -412,12 +454,12 @@
         }
         // --- Воспроизведение текущего видео ---
         function playCurrentVideo() {
-            if (!videoFiles[currentIdx]) return;
+            if (!videoFiles[currentIdx]?.file) return;
             videoPlayer.src = videoFiles[currentIdx].url;
             currentVideoNameElem.textContent = `Текущее видео: ${videoFiles[currentIdx].name}`;
             previousVideoNameElem.textContent = previousIdx !== null && videoFiles[previousIdx] ? `Прошлое видео: ${videoFiles[previousIdx].name}` : '';
             videoPlayer.load();
-            videoPlayer.play();
+            safePlay();
         }
         // --- Обработка выбора папки ---
         selectFolderBtn.addEventListener('click', () => {
@@ -429,31 +471,24 @@
                 .filter(f => f.type.startsWith('video/'))
                 .map(f => ({ name: f.webkitRelativePath || f.name, url: URL.createObjectURL(f), file: f }));
             if (filesArr.length === 0) return;
-            // Восстановление индексов из localStorage
+
             let idxToRestore = 0;
             let prevToRestore = null;
             const stored = loadFromStorage();
             if (stored && Array.isArray(stored.files) && stored.files.length > 0) {
-                // ищем совпадения по имени
-                const storedNames = stored.files.map(f => f.name);
                 const storedIdx = stored.idx ?? 0;
                 const storedPrev = stored.prevIdx ?? null;
-                // соответствие предыдущего видео
                 if (storedPrev !== null && stored.files[storedPrev]) {
                     let foundPrev = filesArr.findIndex(f => f.name === stored.files[storedPrev]?.name);
                     if (foundPrev >= 0) prevToRestore = foundPrev;
                 }
-                
-                // ищем соответствие текущего видео
                 let foundIdx = filesArr.findIndex(f => f.name === stored.files[storedIdx]?.name);
                 if (foundIdx >= 0) {
-                    // Если нашли текущее видео — воспроизводим следующее, если оно есть
                     if (foundIdx < filesArr.length - 1) {
                         idxToRestore = foundIdx + 1;
                         prevToRestore = foundIdx;
                     } else {
-                        // Если текущее — последнее, можно начать сначала или не воспроизводить (оставим без изменения)
-                        idxToRestore = foundIdx; // или 0, если хотите начать сначала
+                        idxToRestore = foundIdx;
                     }
                 }
             }
@@ -464,14 +499,16 @@
             renderVideoList();
             saveToStorage(videoFiles, currentIdx, previousIdx);
         });
-        // --- Автоматическая загрузка из localStorage ---
+        // --- Автоматическая загрузка списка из localStorage (без мёртвого blob:) ---
         window.addEventListener('DOMContentLoaded', () => {
             const stored = loadFromStorage();
             if (stored && Array.isArray(stored.files) && stored.files.length > 0) {
                 videoFiles = stored.files.map(f => ({ ...f }));
                 currentIdx = stored.idx ?? 0;
                 previousIdx = stored.prevIdx ?? null;
-                playCurrentVideo();
+                if (videoFiles[currentIdx]?.file) {
+                    playCurrentVideo();
+                }
                 renderVideoList();
             }
         });
@@ -505,13 +542,12 @@
 
         // Управление воспроизведением по пробелу
         document.addEventListener('keydown', (e) => {
-            // Не срабатывает, если фокус в input/textarea/button
             if (e.code === 'Space' && !['INPUT','TEXTAREA','BUTTON'].includes(document.activeElement.tagName)) {
                 e.preventDefault();
                 if (videoPlayer.paused) {
-                    videoPlayer.play();
+                    safePlay();
                 } else {
-                    videoPlayer.pause();
+                    originalPause();
                 }
             }
         });
@@ -540,7 +576,6 @@
             clearTimeout(cursorTimeout);
             cursorTimeout = setTimeout(hideCursor, 1000);
         });
-        // При загрузке страницы курсор показываем
         showCursor();
 
         // Управление скоростью воспроизведения через select
@@ -549,7 +584,6 @@
             speedSelect.addEventListener('change', function() {
                 videoPlayer.playbackRate = parseFloat(this.value);
             });
-            // Установим значение по умолчанию
             speedSelect.value = videoPlayer.playbackRate.toString();
         }
     </script>
